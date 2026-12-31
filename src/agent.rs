@@ -13,9 +13,9 @@ use crate::control::GetLaunchResult;
 use crate::ids::{Id, IdGenerator};
 use crate::input_sources::{EventOutcome, SourceError, SourceTracker};
 use crate::launch::{
-    CallerAudience, CallerKind, Delegation, DispatchContext, DispatchOutcome, LaunchKey,
-    LaunchReject, LaunchRequest, LaunchService, OriginLogin, ProcessLauncher, ReadbackOutcome,
-    SubmitOutcome,
+    CallerAudience, CallerKind, DelegateOutcome, Delegation, DispatchContext, DispatchOutcome,
+    LaunchDelegate, LaunchKey, LaunchReject, LaunchRequest, LaunchService, OriginLogin,
+    ReadbackOutcome, SubmitOutcome,
 };
 use crate::protocol::{decode_strict, SeqPacket};
 use crate::readiness::{
@@ -306,7 +306,12 @@ impl SessionAgent {
     }
 
     pub fn environment(&self) -> Option<&LaunchEnvironment> {
-        self.gate.as_ref().and_then(EnvironmentGate::current)
+        let gate = self.gate.as_ref()?;
+        let seat = self.current_seat_context()?;
+        if !gate.matches_seat(&seat) {
+            return None;
+        }
+        gate.current()
     }
 
     pub fn startup_sequence(&self) -> Option<u64> {
@@ -378,10 +383,24 @@ impl SessionAgent {
         response: Result<EndpointsResponse, String>,
         seat_gate: SeatGate,
     ) -> Result<GateOutcome, AgentError> {
+        let seat = self.current_seat_context();
         let Some(gate) = self.gate.as_mut() else {
             return Err(AgentError::NotReady("no verified registration"));
         };
-        let outcome = gate.observe(login_valid, registration_generation, response, seat_gate);
+        let Some(seat) = seat else {
+            gate.invalidate();
+            self.launch.invalidate_context();
+            return Ok(GateOutcome::Rejected(
+                crate::readiness::EnvReject::SeatBindingMissing,
+            ));
+        };
+        let outcome = gate.observe(
+            login_valid,
+            registration_generation,
+            response,
+            &seat,
+            seat_gate,
+        );
         match &outcome {
             GateOutcome::Published(_) => self.sync_launch_context()?,
             GateOutcome::Rejected(_) | GateOutcome::IgnoredStale(_) => {
@@ -391,6 +410,13 @@ impl SessionAgent {
             }
         }
         Ok(outcome)
+    }
+
+    pub fn invalidate_environment(&mut self) {
+        if let Some(gate) = self.gate.as_mut() {
+            gate.invalidate();
+        }
+        self.launch.invalidate_context();
     }
 
     pub fn apply_input_sources_read(
@@ -633,9 +659,26 @@ impl SessionAgent {
         &mut self,
         key: &LaunchKey,
         control: &mut dyn crate::control::DomainControl,
-        launcher: &mut dyn ProcessLauncher,
     ) -> DispatchOutcome {
-        self.launch.dispatch(key, control, launcher)
+        self.launch.dispatch(key, control)
+    }
+
+    pub fn delegate_launch(
+        &mut self,
+        key: &LaunchKey,
+        delegate: &mut dyn LaunchDelegate,
+    ) -> DelegateOutcome {
+        self.launch.delegate_launch(key, delegate)
+    }
+
+    pub fn delegate_launch_with_deadline(
+        &mut self,
+        key: &LaunchKey,
+        delegate: &mut dyn LaunchDelegate,
+        deadline_monotonic_ns: u64,
+    ) -> DelegateOutcome {
+        self.launch
+            .delegate_launch_with_deadline(key, delegate, deadline_monotonic_ns)
     }
 
     pub fn apply_launch_readback(&mut self, result: &GetLaunchResult) -> ReadbackOutcome {
@@ -654,6 +697,9 @@ impl SessionAgent {
     fn source_fault(&mut self, reason: Reason) -> SourceUpdate {
         let startup = self.source.invalidate(reason);
         let published = startup.and_then(|startup| self.publish_startup(startup));
+        if let Some(gate) = self.gate.as_mut() {
+            gate.invalidate();
+        }
         self.launch.lose_registration();
         SourceUpdate {
             published,
@@ -670,16 +716,27 @@ impl SessionAgent {
     }
 
     fn sync_launch_context(&mut self) -> Result<(), AgentError> {
-        let Some(environment) = self.environment().cloned() else {
-            self.launch.lose_registration();
-            return Ok(());
-        };
         let Some(anchor) = self.anchor.clone() else {
             self.launch.lose_registration();
             return Ok(());
         };
         let Some(seat) = self.current_seat_context() else {
+            if let Some(gate) = self.gate.as_mut() {
+                gate.invalidate();
+            }
             self.launch.invalidate_context();
+            return Ok(());
+        };
+        let Some(gate) = self.gate.as_ref() else {
+            self.launch.lose_registration();
+            return Ok(());
+        };
+        if !gate.matches_seat(&seat) {
+            self.invalidate_environment();
+            return Ok(());
+        }
+        let Some(environment) = gate.current().cloned() else {
+            self.launch.lose_registration();
             return Ok(());
         };
         let Ok(context) = DispatchContext::from_environment(&anchor, &environment, seat) else {
@@ -693,7 +750,7 @@ impl SessionAgent {
         Ok(())
     }
 
-    fn current_seat_context(&self) -> Option<crate::schema::Context> {
+    pub(crate) fn current_seat_context(&self) -> Option<crate::schema::Context> {
         if self.source.is_faulted() {
             return None;
         }
@@ -726,7 +783,7 @@ mod tests {
     use crate::control::{ControlError, PrepareLaunchReply, PrepareLaunchRequest};
     use crate::ids::SequenceIds;
     use crate::input_sources::InputSourcesSnapshot;
-    use crate::launch::{CallerKind, LaunchStatus, ProcessStartResult};
+    use crate::launch::{CallerKind, LaunchStatus};
     use crate::protocol::encode_call;
     use crate::protocol::{parse_packet, Packet};
     use crate::readiness::{EndpointProtocol, EndpointStatus};
@@ -855,10 +912,28 @@ mod tests {
 
         fn get_endpoints(
             &mut self,
-            _login: &Ref,
-            _domain: &Ref,
+            login: &Ref,
+            domain: &Ref,
         ) -> Result<EndpointsResponse, ControlError> {
-            Err(ControlError::Protocol("unused".into()))
+            Ok(EndpointsResponse {
+                publisher: Some("seatloomd".into()),
+                version: Some("1.0".into()),
+                profile: crate::readiness::MANAGED_PROFILE.into(),
+                role: crate::readiness::DOMAIN_HOST_ROLE.into(),
+                login: login.clone(),
+                domain: domain.clone(),
+                host_generation: id(0x15),
+                endpoints: vec![crate::readiness::EndpointEntry {
+                    endpoint: Ref::new(RefKind::Endpoint, id(0x71), id(0x72)),
+                    protocol: EndpointProtocol::Wayland,
+                    state: EndpointStatus::Ready,
+                    reason: None,
+                    address: Some("wayland-0".into()),
+                    xauthority_path: None,
+                }],
+                authority_generation: id(0x16),
+                revision: 4,
+            })
         }
 
         fn prepare_launch(
@@ -873,6 +948,7 @@ mod tests {
                 launch_slot: id(0x52),
                 launch_id: request.launch_id.clone(),
                 host_generation: request.host_generation.clone(),
+                launch_revision: 1,
                 expires_at_mono_ns: 100,
                 already_registered: false,
             })
@@ -886,23 +962,15 @@ mod tests {
         ) -> Result<GetLaunchResult, ControlError> {
             Err(ControlError::Protocol("unused".into()))
         }
-    }
 
-    struct NoopLauncher {
-        calls: usize,
-    }
-
-    impl ProcessLauncher for NoopLauncher {
-        fn start(
+        fn get_session_seat_gate(
             &mut self,
-            _slot: &Id,
-            _context: &DispatchContext,
-            _request: &LaunchRequest,
-        ) -> ProcessStartResult {
-            self.calls += 1;
-            ProcessStartResult::Started {
-                detail: "pid 42".into(),
-            }
+            _login: &Ref,
+            _domain: &Ref,
+            _seat_id: &Ref,
+            _generation: &Id,
+        ) -> Result<SeatGate, ControlError> {
+            Err(ControlError::Protocol("unused".into()))
         }
     }
 
@@ -1397,6 +1465,9 @@ mod tests {
                 app_id: "org.luwe.Terminal".into(),
                 arguments: vec![],
                 location: None,
+                install_identity_revision: "rev-1".into(),
+                working_directory: None,
+                requested_location: None,
             },
             None,
             0,
@@ -1448,6 +1519,7 @@ mod tests {
         agent
             .reverify(id(0x24), Some(id(0x15)), Some(id(0x16)))
             .expect("new registration");
+        agent.apply_input_sources_read(snapshot(2, true));
         let outcome = agent
             .observe_endpoints(
                 true,
@@ -1505,6 +1577,9 @@ mod tests {
             app_id: "org.luwe.Terminal".into(),
             arguments: vec![],
             location: None,
+            install_identity_revision: "rev-1".into(),
+            working_directory: None,
+            requested_location: None,
         };
         assert!(matches!(
             agent.submit_launch(&caller, request.clone(), None, 0),
@@ -1512,7 +1587,6 @@ mod tests {
         ));
         let old_key = LaunchKey::new(&caller, &agent.origin(), &id(0x01));
         let mut control = FakeControl::ok();
-        let mut app_launcher = NoopLauncher { calls: 0 };
 
         let empty = InputSourcesSnapshot {
             cursor: id(0x92),
@@ -1525,8 +1599,9 @@ mod tests {
         let update = agent.apply_input_sources_read(empty);
         assert!(!update.resync_required);
         assert!(agent.launch().context().is_none());
+        assert!(agent.environment().is_none());
         assert_eq!(
-            agent.dispatch_launch(&old_key, &mut control, &mut app_launcher),
+            agent.dispatch_launch(&old_key, &mut control),
             DispatchOutcome::Rejected(LaunchReject::NotReady)
         );
         let new_request = LaunchRequest {
@@ -1539,22 +1614,31 @@ mod tests {
         );
         assert_eq!(control.reserve_calls, 0);
         assert_eq!(control.prepare_calls, 0);
-        assert_eq!(app_launcher.calls, 0);
 
         let mut reattached = snapshot(3, true);
         reattached.cursor = id(0x93);
         reattached.record.seats[0].context.attachment_generation = id(0x52);
         let update = agent.apply_input_sources_read(reattached);
         assert!(!update.resync_required);
+        assert!(agent.launch().context().is_none());
+        assert!(agent.environment().is_none());
+        let outcome = agent
+            .observe_endpoints(
+                true,
+                &id(0x14),
+                Ok(endpoint_response(1)),
+                SeatGate::authorized(),
+            )
+            .expect("fresh seat gate after reattach");
+        assert!(outcome.published().is_some());
         let context = agent.launch().context().expect("context restored");
         assert_eq!(context.seat.attachment_generation, id(0x52));
         assert_eq!(
-            agent.dispatch_launch(&old_key, &mut control, &mut app_launcher),
+            agent.dispatch_launch(&old_key, &mut control),
             DispatchOutcome::Existing(agent.launch().view(&old_key).unwrap())
         );
         assert_eq!(control.reserve_calls, 0);
         assert_eq!(control.prepare_calls, 0);
-        assert_eq!(app_launcher.calls, 0);
 
         assert!(matches!(
             agent.submit_launch(&caller, new_request, None, 0),
@@ -1562,12 +1646,11 @@ mod tests {
         ));
         let new_key = LaunchKey::new(&caller, &agent.origin(), &id(0x02));
         assert!(matches!(
-            agent.dispatch_launch(&new_key, &mut control, &mut app_launcher),
-            DispatchOutcome::Dispatched(_)
+            agent.dispatch_launch(&new_key, &mut control),
+            DispatchOutcome::Registered(_)
         ));
         assert_eq!(control.reserve_calls, 1);
         assert_eq!(control.prepare_calls, 1);
-        assert_eq!(app_launcher.calls, 1);
     }
 
     #[test]
@@ -1584,6 +1667,9 @@ mod tests {
             app_id: "org.luwe.Terminal".into(),
             arguments: vec!["--new-tab".into()],
             location: None,
+            install_identity_revision: "rev-1".into(),
+            working_directory: None,
+            requested_location: None,
         };
         assert!(matches!(
             agent.submit_launch(&shell_caller, request, None, 0),
@@ -1591,14 +1677,12 @@ mod tests {
         ));
         let key = LaunchKey::new(&shell_caller, &agent.origin(), &id(0x01));
         let mut control = FakeControl::ok();
-        let mut app_launcher = NoopLauncher { calls: 0 };
-        let outcome = agent.dispatch_launch(&key, &mut control, &mut app_launcher);
-        assert!(matches!(outcome, DispatchOutcome::Dispatched(_)));
-        assert_eq!(app_launcher.calls, 1);
+        let outcome = agent.dispatch_launch(&key, &mut control);
+        assert!(matches!(outcome, DispatchOutcome::Registered(_)));
         let view = agent
             .launch_query(&shell_caller, &agent.origin(), &id(0x01))
             .expect("query");
-        assert_eq!(view.status, LaunchStatus::Started);
+        assert_eq!(view.status, LaunchStatus::Registered);
         assert!(view.first_window.is_none());
 
         // Close the old Shell audience as on rebuild; the app continues.
@@ -1609,7 +1693,7 @@ mod tests {
         );
         assert_eq!(
             agent.launch().view(&key).unwrap().status,
-            LaunchStatus::Started
+            LaunchStatus::Registered
         );
     }
 
@@ -1630,6 +1714,9 @@ mod tests {
                     app_id: "org.luwe.Terminal".into(),
                     arguments: vec![],
                     location: None,
+                    install_identity_revision: "rev-1".into(),
+                    working_directory: None,
+                    requested_location: None,
                 },
                 None,
                 0
@@ -1639,13 +1726,11 @@ mod tests {
         agent.lose_registration();
         let key = LaunchKey::new(&caller, &agent.origin(), &id(0x01));
         let mut control = FakeControl::ok();
-        let mut app_launcher = NoopLauncher { calls: 0 };
         assert_eq!(
-            agent.dispatch_launch(&key, &mut control, &mut app_launcher),
+            agent.dispatch_launch(&key, &mut control),
             DispatchOutcome::Rejected(LaunchReject::NotReady)
         );
         assert_eq!(control.prepare_calls, 0);
-        assert_eq!(app_launcher.calls, 0);
     }
 
     #[test]

@@ -126,6 +126,49 @@ pub struct EndpointsResponse {
     pub revision: u64,
 }
 
+impl EndpointsResponse {
+    pub fn validate_publisher(&self) -> Result<(), EnvReject> {
+        if self.profile != MANAGED_PROFILE || self.role != DOMAIN_HOST_ROLE {
+            return Err(EnvReject::WrongPublisher {
+                profile: self.profile.clone(),
+                role: self.role.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn validate_revision(&self) -> Result<(), EnvReject> {
+        if self.revision == 0 {
+            return Err(EnvReject::Malformed("endpoint revision starts at 1".into()));
+        }
+        Ok(())
+    }
+
+    pub fn validate_endpoints(&self) -> Result<(), EnvReject> {
+        let mut seen = BTreeSet::new();
+        let mut has_ready = false;
+        for entry in &self.endpoints {
+            entry.validate()?;
+            if !seen.insert(entry.protocol) {
+                return Err(EnvReject::Malformed("duplicate endpoint protocol".into()));
+            }
+            if entry.state == EndpointStatus::Ready {
+                has_ready = true;
+            }
+        }
+        if !has_ready {
+            return Err(EnvReject::EndpointNotReady);
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), EnvReject> {
+        self.validate_publisher()?;
+        self.validate_revision()?;
+        self.validate_endpoints()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegistrationAnchor {
     pub login: Ref,
@@ -161,31 +204,96 @@ impl RegistrationAnchor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatState {
+    Checking,
+    Greeter,
+    Authenticating,
+    Preparing,
+    Desktop,
+    Retiring,
+    Locked,
+    Recovering,
+    Paused,
+    Quarantined,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SeatGate {
-    pub presentation_ready: bool,
+    pub seat_id: Ref,
+    pub generation: Id,
+    pub authority_generation: Id,
+    pub revision: u64,
+    pub state: SeatState,
+    pub presentation_valid: bool,
     pub input_route_valid: bool,
 }
 
 impl SeatGate {
+    pub fn validate(&self) -> Result<(), EnvReject> {
+        if self.seat_id.kind != RefKind::Seat {
+            return Err(EnvReject::Malformed(
+                "seat gate seat_id must be kind seat".into(),
+            ));
+        }
+        if self.seat_id.generation != self.generation {
+            return Err(EnvReject::Malformed(
+                "seat gate generation must match the seat reference".into(),
+            ));
+        }
+        if self.revision == 0 {
+            return Err(EnvReject::Malformed(
+                "seat gate revision starts at 1".into(),
+            ));
+        }
+        if (self.presentation_valid || self.input_route_valid) && self.state != SeatState::Desktop {
+            return Err(EnvReject::Malformed(
+                "seat gate booleans require desktop state".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn with_flags(presentation_valid: bool, input_route_valid: bool) -> Self {
+        Self {
+            seat_id: Ref::new(
+                RefKind::Seat,
+                Id::from_bytes([0x41; 16]),
+                Id::from_bytes([0x42; 16]),
+            ),
+            generation: Id::from_bytes([0x42; 16]),
+            authority_generation: Id::from_bytes([0x16; 16]),
+            revision: 1,
+            state: if presentation_valid || input_route_valid {
+                SeatState::Desktop
+            } else {
+                SeatState::Checking
+            },
+            presentation_valid,
+            input_route_valid,
+        }
+    }
+
+    #[cfg(test)]
     pub fn authorized() -> Self {
-        Self {
-            presentation_ready: true,
-            input_route_valid: true,
-        }
+        Self::with_flags(true, true)
     }
 
+    #[cfg(test)]
+    pub fn unavailable() -> Self {
+        Self::with_flags(false, false)
+    }
+
+    #[cfg(test)]
     pub fn without_presentation() -> Self {
-        Self {
-            presentation_ready: false,
-            input_route_valid: true,
-        }
+        Self::with_flags(false, true)
     }
 
+    #[cfg(test)]
     pub fn without_input_route() -> Self {
-        Self {
-            presentation_ready: true,
-            input_route_valid: false,
-        }
+        Self::with_flags(true, false)
     }
 }
 
@@ -237,6 +345,7 @@ impl LaunchEnvironment {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EnvReject {
     LoginInvalid,
+    SeatBindingMissing,
     SeatPresentationNotReady,
     SeatInputRouteInvalid,
     AuthorityError,
@@ -272,11 +381,21 @@ impl GateOutcome {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SeatProjection {
+    authority_generation: Id,
+    seat_id: Ref,
+    generation: Id,
+    revision: u64,
+}
+
 pub struct EnvironmentGate {
     anchor: RegistrationAnchor,
     bound_host: Option<Id>,
     bound_authority: Option<Id>,
     last_revision: Option<u64>,
+    seat_projection: Option<SeatProjection>,
+    published_seat: Option<Ref>,
     current: Option<LaunchEnvironment>,
 }
 
@@ -287,6 +406,8 @@ impl EnvironmentGate {
             bound_authority: anchor.authority_generation.clone(),
             anchor,
             last_revision: None,
+            seat_projection: None,
+            published_seat: None,
             current: None,
         }
     }
@@ -301,6 +422,11 @@ impl EnvironmentGate {
 
     pub fn invalidate(&mut self) {
         self.current = None;
+        self.published_seat = None;
+    }
+
+    pub fn matches_seat(&self, context: &crate::schema::Context) -> bool {
+        self.published_seat.as_ref() == Some(&context.seat)
     }
 
     pub fn observe(
@@ -308,10 +434,12 @@ impl EnvironmentGate {
         login_valid: bool,
         registration_generation: &Id,
         response: Result<EndpointsResponse, String>,
+        seat: &crate::schema::Context,
         seat_gate: SeatGate,
     ) -> GateOutcome {
         let reject = |gate: &mut Self, reason: EnvReject| {
             gate.current = None;
+            gate.published_seat = None;
             GateOutcome::Rejected(reason)
         };
         if !login_valid {
@@ -324,16 +452,13 @@ impl EnvironmentGate {
             Ok(response) => response,
             Err(_) => return reject(self, EnvReject::AuthorityError),
         };
-        if response.profile != MANAGED_PROFILE || response.role != DOMAIN_HOST_ROLE {
-            return reject(
-                self,
-                EnvReject::WrongPublisher {
-                    profile: response.profile,
-                    role: response.role,
-                },
-            );
+        if let Err(reason) = response.validate_publisher() {
+            return reject(self, reason);
         }
         if response.login != self.anchor.login || response.domain != self.anchor.domain {
+            return reject(self, EnvReject::AuthorityError);
+        }
+        if seat.login != self.anchor.login || seat.domain != self.anchor.domain {
             return reject(self, EnvReject::AuthorityError);
         }
         if let Some(host) = &self.anchor.host_generation {
@@ -343,39 +468,61 @@ impl EnvironmentGate {
         }
         if let Some(authority) = &self.bound_authority {
             if &response.authority_generation != authority {
+                if self.anchor.authority_generation.is_none() {
+                    self.bound_authority = Some(response.authority_generation.clone());
+                    self.last_revision = None;
+                    self.seat_projection = None;
+                }
                 return reject(self, EnvReject::StaleAuthority);
             }
         }
-        if response.revision == 0 {
-            return reject(
-                self,
-                EnvReject::Malformed("endpoint revision starts at 1".into()),
-            );
+        if let Err(reason) = response.validate_revision() {
+            return reject(self, reason);
         }
         if let Some(previous) = self.last_revision {
             if response.revision < previous {
                 return GateOutcome::IgnoredStale(EnvReject::StaleRevision);
             }
         }
-        if !seat_gate.presentation_ready {
+        if let Err(reason) = seat_gate.validate() {
+            return reject(self, reason);
+        }
+        if let Err(error) = seat.validate() {
+            return reject(self, EnvReject::Malformed(error.to_string()));
+        }
+        if seat_gate.seat_id != seat.seat || seat_gate.generation != seat.seat.generation {
+            return reject(self, EnvReject::StaleGeneration);
+        }
+        if seat_gate.authority_generation != response.authority_generation {
+            return reject(self, EnvReject::StaleAuthority);
+        }
+        if let Some(previous) = &self.seat_projection {
+            if previous.authority_generation == seat_gate.authority_generation
+                && previous.seat_id == seat_gate.seat_id
+                && previous.generation == seat_gate.generation
+                && seat_gate.revision < previous.revision
+            {
+                return GateOutcome::IgnoredStale(EnvReject::StaleRevision);
+            }
+        }
+        self.seat_projection = Some(SeatProjection {
+            authority_generation: seat_gate.authority_generation.clone(),
+            seat_id: seat_gate.seat_id.clone(),
+            generation: seat_gate.generation.clone(),
+            revision: seat_gate.revision,
+        });
+        if !seat_gate.presentation_valid {
             return reject(self, EnvReject::SeatPresentationNotReady);
         }
         if !seat_gate.input_route_valid {
             return reject(self, EnvReject::SeatInputRouteInvalid);
         }
+        if let Err(reason) = response.validate_endpoints() {
+            return reject(self, reason);
+        }
         let mut vars = BTreeMap::new();
-        let mut seen = BTreeSet::new();
         let mut endpoints = Vec::new();
         for entry in &response.endpoints {
-            if let Err(reason) = entry.validate() {
-                return reject(self, reason);
-            }
-            if !seen.insert(entry.protocol) {
-                return reject(
-                    self,
-                    EnvReject::Malformed("duplicate endpoint protocol".into()),
-                );
-            }
             if entry.state != EndpointStatus::Ready {
                 continue;
             }
@@ -400,9 +547,6 @@ impl EnvironmentGate {
                 endpoint: entry.endpoint.clone(),
             });
         }
-        if endpoints.is_empty() {
-            return reject(self, EnvReject::EndpointNotReady);
-        }
         self.bound_host = Some(response.host_generation.clone());
         self.bound_authority = Some(response.authority_generation.clone());
         self.last_revision = Some(response.revision);
@@ -415,8 +559,10 @@ impl EnvironmentGate {
             endpoints,
         };
         if self.current.as_ref() == Some(&environment) {
+            self.published_seat = Some(seat.seat.clone());
             return GateOutcome::Published(environment);
         }
+        self.published_seat = Some(seat.seat.clone());
         self.current = Some(environment.clone());
         GateOutcome::Published(environment)
     }
@@ -425,7 +571,11 @@ impl EnvironmentGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::test_support::{id, login_ref};
+    use crate::schema::test_support::{context, id, login_ref};
+
+    fn seat() -> crate::schema::Context {
+        context(login_ref(0x11, 0x12))
+    }
 
     fn anchor() -> RegistrationAnchor {
         RegistrationAnchor::new(
@@ -489,6 +639,21 @@ mod tests {
         )
     }
 
+    fn seat_gate(
+        revision: u64,
+        state: SeatState,
+        presentation_valid: bool,
+        input_route_valid: bool,
+    ) -> SeatGate {
+        SeatGate {
+            revision,
+            state,
+            presentation_valid,
+            input_route_valid,
+            ..SeatGate::authorized()
+        }
+    }
+
     #[test]
     fn publishes_only_current_wayland_and_x11_environment() {
         let mut gate = EnvironmentGate::new(anchor());
@@ -496,6 +661,7 @@ mod tests {
             true,
             &id(0x14),
             Ok(response(vec![wayland_ready(), x11_ready()], 1)),
+            &seat(),
             SeatGate::authorized(),
         );
         let environment = outcome.published().expect("published");
@@ -547,6 +713,7 @@ mod tests {
                 true,
                 &id(0x14),
                 Ok(response(vec![entry], 1)),
+                &seat(),
                 SeatGate::authorized(),
             );
             assert!(outcome.published().is_none());
@@ -561,6 +728,7 @@ mod tests {
             true,
             &id(0x14),
             Err("authority error".into()),
+            &seat(),
             SeatGate::authorized(),
         );
         assert_eq!(error.rejection(), Some(&EnvReject::AuthorityError));
@@ -569,6 +737,7 @@ mod tests {
             true,
             &id(0x99),
             Ok(response(vec![wayland_ready()], 1)),
+            &seat(),
             SeatGate::authorized(),
         );
         assert_eq!(
@@ -578,7 +747,13 @@ mod tests {
 
         let mut old_authority = response(vec![wayland_ready()], 1);
         old_authority.authority_generation = id(0x98);
-        let stale = gate.observe(true, &id(0x14), Ok(old_authority), SeatGate::authorized());
+        let stale = gate.observe(
+            true,
+            &id(0x14),
+            Ok(old_authority),
+            &seat(),
+            SeatGate::authorized(),
+        );
         assert_eq!(stale.rejection(), Some(&EnvReject::StaleAuthority));
         assert!(gate.current().is_none());
     }
@@ -599,6 +774,7 @@ mod tests {
                 )],
                 2,
             )),
+            &seat(),
             SeatGate::authorized(),
         );
         assert_eq!(
@@ -610,6 +786,7 @@ mod tests {
             true,
             &id(0x14),
             Ok(response(vec![wayland_ready()], 1)),
+            &seat(),
             SeatGate::authorized(),
         );
         assert_eq!(older.rejection(), Some(&EnvReject::StaleRevision));
@@ -626,12 +803,14 @@ mod tests {
             true,
             &id(0x14),
             Ok(response(vec![wayland_ready()], 1)),
+            &seat(),
             SeatGate::authorized(),
         );
         let invalid_login = gate.observe(
             false,
             &id(0x14),
             Ok(response(vec![wayland_ready()], 2)),
+            &seat(),
             SeatGate::authorized(),
         );
         assert_eq!(invalid_login.rejection(), Some(&EnvReject::LoginInvalid));
@@ -641,6 +820,7 @@ mod tests {
             true,
             &id(0x14),
             Ok(response(vec![wayland_ready()], 2)),
+            &seat(),
             SeatGate::without_presentation(),
         );
         assert_eq!(
@@ -651,6 +831,7 @@ mod tests {
             true,
             &id(0x14),
             Ok(response(vec![wayland_ready()], 2)),
+            &seat(),
             SeatGate::without_input_route(),
         );
         assert_eq!(
@@ -666,6 +847,7 @@ mod tests {
             true,
             &id(0x14),
             Ok(response(vec![wayland_ready()], 1)),
+            &seat(),
             SeatGate::authorized(),
         );
         let retired = gate.observe(
@@ -681,6 +863,7 @@ mod tests {
                 )],
                 2,
             )),
+            &seat(),
             SeatGate::authorized(),
         );
         assert_eq!(retired.rejection(), Some(&EnvReject::EndpointNotReady));
@@ -693,7 +876,7 @@ mod tests {
         let mut wrong = response(vec![wayland_ready()], 1);
         wrong.role = "seatloomd".into();
         assert!(matches!(
-            gate.observe(true, &id(0x14), Ok(wrong), SeatGate::authorized()),
+            gate.observe(true, &id(0x14), Ok(wrong), &seat(), SeatGate::authorized()),
             GateOutcome::Rejected(EnvReject::WrongPublisher { .. })
         ));
 
@@ -709,6 +892,7 @@ mod tests {
                 true,
                 &id(0x14),
                 Ok(response(vec![malformed], 2)),
+                &seat(),
                 SeatGate::authorized()
             ),
             GateOutcome::Rejected(EnvReject::Malformed(_))
@@ -726,6 +910,7 @@ mod tests {
                 true,
                 &id(0x14),
                 Ok(response(vec![hidden], 2)),
+                &seat(),
                 SeatGate::authorized()
             ),
             GateOutcome::Rejected(EnvReject::Malformed(_))
@@ -744,15 +929,250 @@ mod tests {
             true,
             &id(0x14),
             Ok(response(vec![wayland_ready()], 1)),
+            &seat(),
             SeatGate::authorized(),
         );
         assert!(first_outcome.published().is_some());
 
         let wrong_login = response(vec![wayland_ready()], 1);
-        let second_outcome =
-            second.observe(true, &id(0x24), Ok(wrong_login), SeatGate::authorized());
+        let second_outcome = second.observe(
+            true,
+            &id(0x24),
+            Ok(wrong_login),
+            &seat(),
+            SeatGate::authorized(),
+        );
         assert_eq!(second_outcome.rejection(), Some(&EnvReject::AuthorityError));
         assert!(second.current().is_none());
         assert!(first.current().is_some());
+    }
+
+    #[test]
+    fn malformed_seat_gate_receipts_are_rejected_without_publishing() {
+        let base = SeatGate::authorized();
+        let cases = [
+            SeatGate {
+                seat_id: Ref::new(RefKind::Login, id(0x41), id(0x42)),
+                ..base.clone()
+            },
+            SeatGate {
+                generation: id(0x43),
+                ..base.clone()
+            },
+            SeatGate {
+                revision: 0,
+                ..base.clone()
+            },
+            SeatGate {
+                state: SeatState::Paused,
+                ..base.clone()
+            },
+        ];
+        for receipt in cases {
+            let mut gate = EnvironmentGate::new(anchor());
+            let outcome = gate.observe(
+                true,
+                &id(0x14),
+                Ok(response(vec![wayland_ready()], 1)),
+                &seat(),
+                receipt,
+            );
+            assert!(matches!(outcome.rejection(), Some(EnvReject::Malformed(_))));
+            assert!(gate.current().is_none());
+        }
+    }
+
+    #[test]
+    fn seat_gate_seat_generation_and_authority_mismatches_fail_closed() {
+        let mut gate = EnvironmentGate::new(anchor());
+        let published = gate.observe(
+            true,
+            &id(0x14),
+            Ok(response(vec![wayland_ready()], 1)),
+            &seat(),
+            SeatGate::authorized(),
+        );
+        assert!(published.published().is_some());
+        assert!(gate.matches_seat(&seat()));
+
+        let wrong_seat = SeatGate {
+            seat_id: Ref::new(RefKind::Seat, id(0x43), id(0x42)),
+            ..SeatGate::authorized()
+        };
+        let mismatch = gate.observe(
+            true,
+            &id(0x14),
+            Ok(response(vec![wayland_ready()], 2)),
+            &seat(),
+            wrong_seat,
+        );
+        assert_eq!(mismatch.rejection(), Some(&EnvReject::StaleGeneration));
+        assert!(gate.current().is_none());
+        assert!(!gate.matches_seat(&seat()));
+
+        let recovered = gate.observe(
+            true,
+            &id(0x14),
+            Ok(response(vec![wayland_ready()], 3)),
+            &seat(),
+            SeatGate::authorized(),
+        );
+        assert!(recovered.published().is_some());
+
+        let wrong_generation = SeatGate {
+            seat_id: Ref::new(RefKind::Seat, id(0x41), id(0x43)),
+            generation: id(0x43),
+            ..SeatGate::authorized()
+        };
+        let stale = gate.observe(
+            true,
+            &id(0x14),
+            Ok(response(vec![wayland_ready()], 4)),
+            &seat(),
+            wrong_generation,
+        );
+        assert_eq!(stale.rejection(), Some(&EnvReject::StaleGeneration));
+        assert!(gate.current().is_none());
+
+        let wrong_authority = SeatGate {
+            authority_generation: id(0x99),
+            ..SeatGate::authorized()
+        };
+        let stale_authority = gate.observe(
+            true,
+            &id(0x14),
+            Ok(response(vec![wayland_ready()], 5)),
+            &seat(),
+            wrong_authority,
+        );
+        assert_eq!(
+            stale_authority.rejection(),
+            Some(&EnvReject::StaleAuthority)
+        );
+        assert!(gate.current().is_none());
+
+        let foreign_seat = context(login_ref(0x21, 0x22));
+        let foreign = gate.observe(
+            true,
+            &id(0x14),
+            Ok(response(vec![wayland_ready()], 6)),
+            &foreign_seat,
+            SeatGate::authorized(),
+        );
+        assert_eq!(foreign.rejection(), Some(&EnvReject::AuthorityError));
+        assert!(gate.current().is_none());
+    }
+
+    #[test]
+    fn stale_seat_gate_revision_is_ignored_and_fresh_readback_recovers() {
+        let mut gate = EnvironmentGate::new(anchor());
+        let initial = gate.observe(
+            true,
+            &id(0x14),
+            Ok(response(vec![wayland_ready()], 1)),
+            &seat(),
+            SeatGate {
+                revision: 4,
+                ..SeatGate::authorized()
+            },
+        );
+        let initial = initial.published().expect("published").clone();
+
+        let stale = gate.observe(
+            true,
+            &id(0x14),
+            Ok(response(vec![wayland_ready()], 2)),
+            &seat(),
+            SeatGate {
+                revision: 3,
+                ..SeatGate::authorized()
+            },
+        );
+        assert_eq!(stale.rejection(), Some(&EnvReject::StaleRevision));
+        assert_eq!(gate.current(), Some(&initial));
+
+        let paused = gate.observe(
+            true,
+            &id(0x14),
+            Ok(response(vec![wayland_ready()], 3)),
+            &seat(),
+            seat_gate(5, SeatState::Paused, false, false),
+        );
+        assert_eq!(
+            paused.rejection(),
+            Some(&EnvReject::SeatPresentationNotReady)
+        );
+        assert!(gate.current().is_none());
+
+        let no_input = gate.observe(
+            true,
+            &id(0x14),
+            Ok(response(vec![wayland_ready()], 4)),
+            &seat(),
+            seat_gate(6, SeatState::Desktop, true, false),
+        );
+        assert_eq!(
+            no_input.rejection(),
+            Some(&EnvReject::SeatInputRouteInvalid)
+        );
+        assert!(gate.current().is_none());
+
+        let recovered = gate.observe(
+            true,
+            &id(0x14),
+            Ok(response(vec![wayland_ready()], 5)),
+            &seat(),
+            seat_gate(7, SeatState::Desktop, true, true),
+        );
+        assert!(recovered.published().is_some());
+
+        let mut other_seat = seat();
+        other_seat.seat = Ref::new(RefKind::Seat, id(0x43), id(0x44));
+        let new_identity = gate.observe(
+            true,
+            &id(0x14),
+            Ok(response(vec![wayland_ready()], 6)),
+            &other_seat,
+            SeatGate {
+                seat_id: Ref::new(RefKind::Seat, id(0x43), id(0x44)),
+                generation: id(0x44),
+                authority_generation: id(0x16),
+                revision: 1,
+                state: SeatState::Desktop,
+                presentation_valid: true,
+                input_route_valid: true,
+            },
+        );
+        assert!(new_identity.published().is_some());
+        assert!(gate.matches_seat(&other_seat));
+        assert!(!gate.matches_seat(&seat()));
+    }
+
+    #[test]
+    fn seat_gate_wire_is_strict_about_fields_states_and_revisions() {
+        let valid = serde_json::json!({
+            "seat_id": Ref::new(RefKind::Seat, id(0x41), id(0x42)),
+            "generation": id(0x42),
+            "authority_generation": id(0x16),
+            "revision": 1,
+            "state": "desktop",
+            "presentation_valid": true,
+            "input_route_valid": true,
+        });
+        let gate: SeatGate = serde_json::from_value(valid.clone()).expect("valid gate");
+        assert_eq!(gate.state, SeatState::Desktop);
+        assert!(gate.validate().is_ok());
+
+        let mut extra = valid.clone();
+        extra["role"] = serde_json::json!("seatloom_domain");
+        assert!(serde_json::from_value::<SeatGate>(extra).is_err());
+
+        let mut unknown_state = valid.clone();
+        unknown_state["state"] = serde_json::json!("active");
+        assert!(serde_json::from_value::<SeatGate>(unknown_state).is_err());
+
+        let mut missing = valid;
+        missing.as_object_mut().unwrap().remove("input_route_valid");
+        assert!(serde_json::from_value::<SeatGate>(missing).is_err());
     }
 }

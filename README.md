@@ -41,8 +41,10 @@ through the system login flow and the shell.
 Implemented in Rust for the managed LUWE path. The library exposes the per-login
 session agent, endpoint readiness gate, launch service, input-source projection
 and the Shell startup channel; the `luwe-session` binary wires the protected
-authority and launcher sockets. It does not connect or send requests on the
-unfrozen Seatloom C-R8-Q control line.
+authority, launcher and Seatloom control sockets. The Session side consumes the
+ADR-027 option A C-R2/C-R8-Q control semantics: negotiate first, read
+`GetEndpoints` without a mutation header, reserve a one-time request ID before
+`PrepareLaunch`, and track `launch_revision` and first-window readback.
 
 The authoritative behavior is the design in the project design repository
 (`tsic/lume-design`, private; ask a maintainer for access), frozen at the issue
@@ -91,10 +93,13 @@ discovery settings from the Seatloom launch environment and from optional
   (default `/run/luwe/shell-input/launcher.sock`) select the protected peers.
   `LUWE_SESSION_AUTHORITY_UID` and `LUWE_SESSION_LAUNCHER_UID` pin the
   expected peer UIDs (default `0`). `LUWE_SESSION_CONTROL_SOCKET` (default
-  `/run/seatloom/runtime/control.sock`) and `LUWE_SESSION_CONTROL_UID` are
-  parsed as reserved discovery settings only; the runtime does not connect to
-  that socket or send its temporary handshake/read requests until the frozen
-  control wire lands.
+  `/run/seatloom/runtime/control.sock`) and `LUWE_SESSION_CONTROL_UID` select
+  the protected Seatloom control socket. The runtime negotiates C-R2 major 1,
+  reads `GetEndpoints`, and reads C-1 `GetSessionSeatGate` bound to the current
+  source seat binding; it publishes a launch environment only when both
+  presentation and input-route verdicts are true for the current revision, and
+  any failure, false verdict, stale generation or authority change closes the
+  environment until a fresh readback succeeds.
 - `LUWE_SESSION_REBUILD_DIR` stores the per-login Shell rebuild ledger
   (default `$XDG_RUNTIME_DIR/luwe-session`, or
   `/run/user/<uid>/luwe-session`). `--version` prints the binary and schema
@@ -104,9 +109,10 @@ discovery settings from the Seatloom launch environment and from optional
 managed path never uses a compositor producer credential and imports no frame
 or media channel.
 
-The runtime stays fail-closed in this revision: it does not publish a launch
-environment or start a Shell until the frozen C-1 login/seat presentation and
-input-route readback exists. Source subscriptions track the 10 s heartbeat
+The runtime connects the protected control socket, consumes `GetEndpoints` and
+the C-1 `GetSessionSeatGate` receipt, and closes the environment whenever the
+seat gate is false, stale or unreadable so it never publishes an environment or
+starts a Shell on cached facts. Source subscriptions track the 10 s heartbeat
 against the 30 s liveness limit, immediately publish an invalidated full Shell
 record without old addresses on loss, disconnect or `resync_required`, and
 recover only after a protected full read is confirmed by a new subscription
@@ -118,12 +124,37 @@ replies and known oversized replay during `subscribe_startup` report
 overflow keeps the frozen `resync_required` notification and never closes the
 channel.
 
-The protected Seatloom control wire for `GetEndpoints`, `PrepareLaunch`,
-`GetLaunch` and `ReserveRequestId`, the C-1 seat-gate readback, and the
-Shell/Files application request transport are not frozen at this anchor. The
-library exposes the corresponding operations; the binary does not fabricate a
-domain host, a Shell launch, a control connection or an unfrozen request
-protocol. Traceability and current gaps are recorded in `docs/dev/map.md`.
+The Session side implements the C-R2/C-R8-Q consumer surface, including
+`GetEndpoints`, C-1 `GetSessionSeatGate`, `ReserveRequestId`, `PrepareLaunch`,
+`GetLaunch` readback, and the C-2 managed `DelegateLaunch` consumer over the
+frozen private manager `AF_UNIX SOCK_SEQPACKET` v1 wire (`GetLaunchSupervisor`
+discovery followed by `DelegateLaunch`). The client enforces the 16 KiB strict
+JSON framing, complete envelope and nested `Ref` key sets before `version`,
+identity/connection binding, monotonic receipt and accepted deadlines. Raw JSON
+bytes are parsed iteratively within the 16 KiB record bound with no generic
+decoder depth cap, so deeply nested wrong-type field values remain
+classification-first while only `requested_location` keeps the frozen depth-8
+validation limit. Completed nested objects below the envelope/`Ref` layers are
+collapsed to an opaque marker, so releasing parsed values or abandoning a
+failed parse never recurses on the input depth. Raw JSON number tokens are classified before type and range
+checks: decimal/exponent tokens in `version` remain business
+`invalid_argument` rejections with a reusable connection, while integer
+versions beyond the accepted integer close the connection. Other field type,
+string, integer or `Ref` kind violations are business `invalid_argument`
+rejections that leave the connection reusable, while integer versions other
+than 1 and structural envelope violations close the connection without a
+reply. A
+rejected, expired or timed-out operation stays at `registered` with its slot
+unconsumed and no automatic retry. The inherited
+manager connection and the login-authority-issued `session_instance` are
+injected explicitly through the library seam; the runtime does not yet have a
+frozen startup provider for that inherited connection. The trusted installation
+revision is an explicit library input on the launch request until an install
+registry provider is wired, and the runtime does not fabricate a supervisor,
+Shell launch, application request transport or private manager path. The
+public field-level control JSON encoding remains an internal adapter pending
+cross-repo alignment. Traceability and current gaps are recorded in
+`docs/dev/map.md`.
 
 ## Contributing
 

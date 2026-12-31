@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::agent::{AgentConfig, AgentError, SessionAgent, ShellRecovery};
 use crate::authority::{AuthorityApi, AuthorityError, AuthorityWire, LauncherWire, SourceEvent};
+use crate::control::{ControlError, DomainControl, SeatloomControlClient};
 use crate::ids::{Id, RandomIds};
 use crate::schema::{Reason, Ref, RefKind};
 
@@ -26,12 +27,12 @@ pub struct RuntimeConfig {
     pub seat: Ref,
     pub session_generation: Id,
     pub uid: u32,
-    /// Reserved for the frozen C-R8-Q control wire; the runtime does not connect it yet.
+    /// Protected Seatloom C-R2/C-R8-Q control socket used for endpoint readback.
     pub control_socket: PathBuf,
     pub authority_socket: PathBuf,
     pub launcher_socket: PathBuf,
     pub rebuild_dir: Option<PathBuf>,
-    /// Reserved for the frozen C-R8-Q control wire; the runtime does not connect it yet.
+    /// Expected UID of the Seatloom control service.
     pub control_uid: u32,
     pub authority_uid: u32,
     pub launcher_uid: u32,
@@ -229,6 +230,7 @@ pub fn run_config(config: RuntimeConfig) -> Result<(), RuntimeError> {
     agent.reverify(registration_generation.clone(), None, None)?;
     install_logout_handlers();
 
+    let mut control = ControlState::new();
     let mut authority: Option<AuthorityWire> = None;
     let initial_now = Instant::now();
     let mut source_state = SourceState::new(initial_now);
@@ -240,6 +242,7 @@ pub fn run_config(config: RuntimeConfig) -> Result<(), RuntimeError> {
         config.authority_uid,
         initial_now,
     )?;
+    poll_control(&mut agent, &mut control, &config, &registration_generation)?;
 
     loop {
         if LOGOUT_REQUESTED.load(Ordering::SeqCst) {
@@ -263,6 +266,7 @@ pub fn run_config(config: RuntimeConfig) -> Result<(), RuntimeError> {
             config.authority_uid,
             now,
         )?;
+        poll_control(&mut agent, &mut control, &config, &registration_generation)?;
 
         ensure_shell(&mut agent, &mut launcher, &mut authority)?;
 
@@ -323,6 +327,68 @@ impl SourceClock {
 struct SourceState {
     clock: SourceClock,
     subscribed: bool,
+}
+
+struct ControlState {
+    client: Option<SeatloomControlClient>,
+}
+
+impl ControlState {
+    fn new() -> Self {
+        Self { client: None }
+    }
+}
+
+fn poll_control(
+    agent: &mut SessionAgent,
+    control: &mut ControlState,
+    config: &RuntimeConfig,
+    registration_generation: &Id,
+) -> Result<(), RuntimeError> {
+    let Some(seat) = agent.current_seat_context() else {
+        agent.invalidate_environment();
+        return Ok(());
+    };
+    if control.client.is_none() {
+        match SeatloomControlClient::connect(&config.control_socket, config.control_uid) {
+            Ok(client) => control.client = Some(client),
+            Err(_) => {
+                agent.invalidate_environment();
+                return Ok(());
+            }
+        }
+    }
+    let Some(client) = control.client.as_mut() else {
+        agent.invalidate_environment();
+        return Ok(());
+    };
+    let endpoints = match client.get_endpoints(&config.login, &config.domain) {
+        Ok(endpoints) => endpoints,
+        Err(error) => {
+            agent.invalidate_environment();
+            if !matches!(error, ControlError::Rejected(Reason::NotReady)) {
+                control.client = None;
+            }
+            return Ok(());
+        }
+    };
+    let seat_gate = match client.get_session_seat_gate(
+        &config.login,
+        &config.domain,
+        &seat.seat,
+        &seat.seat.generation,
+    ) {
+        Ok(gate) => gate,
+        Err(error) => {
+            agent.invalidate_environment();
+            if !matches!(error, ControlError::Rejected(Reason::NotReady)) {
+                control.client = None;
+            }
+            return Ok(());
+        }
+    };
+    let _ = agent.observe_endpoints(true, registration_generation, Ok(endpoints), seat_gate)?;
+    Ok(())
 }
 
 impl SourceState {
@@ -500,9 +566,27 @@ mod tests {
     };
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
+    use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
     use std::thread;
+
+    fn read_control_frame(stream: &mut std::os::unix::net::UnixStream) -> Value {
+        let mut length = [0u8; 4];
+        stream.read_exact(&mut length).expect("length");
+        let mut body = vec![0u8; u32::from_le_bytes(length) as usize];
+        stream.read_exact(&mut body).expect("body");
+        serde_json::from_slice(&body).expect("json")
+    }
+
+    fn write_control_frame(stream: &mut std::os::unix::net::UnixStream, value: Value) {
+        let body = serde_json::to_vec(&value).expect("encode");
+        stream
+            .write_all(&(body.len() as u32).to_le_bytes())
+            .and_then(|_| stream.write_all(&body))
+            .expect("frame");
+    }
 
     struct TestLauncher {
         shell_generation: Id,
@@ -980,6 +1064,7 @@ mod tests {
     #[test]
     fn source_liveness_loss_invalidates_shell_record_then_recovers_from_full_read_and_new_cursor() {
         let (server_socket, client_socket) = SeqPacket::socketpair().expect("pair");
+        let (heartbeat_tx, heartbeat_rx) = mpsc::channel();
         let server = thread::spawn(move || {
             negotiate_server(&server_socket);
             let (call_id, op, args) = server_read(&server_socket);
@@ -999,6 +1084,7 @@ mod tests {
             assert_eq!(args["cursor"], json!(id(0x91)));
             server_reply(&server_socket, &call_id, json!({}));
             server_socket.send(&encode_heartbeat()).expect("heartbeat");
+            heartbeat_tx.send(()).expect("heartbeat signal");
 
             let (call_id, op, _) = server_read(&server_socket);
             assert_eq!(op, "read_input_sources");
@@ -1035,6 +1121,7 @@ mod tests {
             .expect("observe endpoints");
         let (client, _launcher) = launch_and_subscribe_channel(&mut agent, t0);
 
+        heartbeat_rx.recv().expect("heartbeat queued");
         let t_heartbeat = t0 + Duration::from_secs(29);
         assert!(
             drain_source_events(&mut agent, &mut authority, &mut clock, t_heartbeat)
@@ -1302,5 +1389,193 @@ mod tests {
             Err(AgentError::NotReady(_))
         ));
         assert_eq!(launcher.calls, 0);
+    }
+
+    fn control_config(socket: PathBuf) -> RuntimeConfig {
+        RuntimeConfig {
+            login: login_ref(0x11, 0x12),
+            domain: Ref::new(RefKind::Domain, id(0x31), id(0x32)),
+            seat: Ref::new(RefKind::Seat, id(0x41), id(0x42)),
+            session_generation: id(0x13),
+            uid: unsafe { libc::getuid() },
+            control_socket: socket,
+            authority_socket: PathBuf::from("/tmp/authority.sock"),
+            launcher_socket: PathBuf::from("/tmp/launcher.sock"),
+            rebuild_dir: None,
+            control_uid: unsafe { libc::getuid() },
+            authority_uid: 0,
+            launcher_uid: 0,
+            credential_fd: None,
+        }
+    }
+
+    fn seat_gate_json(
+        revision: u64,
+        state: &str,
+        presentation_valid: bool,
+        input_route_valid: bool,
+    ) -> Value {
+        json!({
+            "seat_id": Ref::new(RefKind::Seat, id(0x41), id(0x42)),
+            "generation": id(0x42),
+            "authority_generation": id(0x16),
+            "revision": revision,
+            "state": state,
+            "presentation_valid": presentation_valid,
+            "input_route_valid": input_route_valid,
+        })
+    }
+
+    #[test]
+    fn control_readback_publishes_environment_with_current_seat_gate() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let socket = directory.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let negotiate = read_control_frame(&mut stream);
+            assert_eq!(negotiate["op"], "negotiate");
+            write_control_frame(
+                &mut stream,
+                json!({
+                    "major": 1,
+                    "minor": 0,
+                    "authority_generation": id(0x16),
+                }),
+            );
+            let endpoints = read_control_frame(&mut stream);
+            assert_eq!(endpoints["op"], "get_endpoints");
+            assert!(endpoints.get("meta").is_none());
+            write_control_frame(
+                &mut stream,
+                serde_json::to_value(endpoint_response(1)).unwrap(),
+            );
+            let gate = read_control_frame(&mut stream);
+            assert_eq!(gate["op"], "get_session_seat_gate");
+            assert!(gate.get("meta").is_none());
+            assert_eq!(gate["login"], json!(login_ref(0x11, 0x12)));
+            assert_eq!(
+                gate["domain"],
+                json!(Ref::new(RefKind::Domain, id(0x31), id(0x32)))
+            );
+            assert_eq!(
+                gate["seat_id"],
+                json!(Ref::new(RefKind::Seat, id(0x41), id(0x42)))
+            );
+            assert_eq!(gate["generation"], json!(id(0x42)));
+            write_control_frame(&mut stream, seat_gate_json(1, "desktop", true, true));
+        });
+        let config = control_config(socket);
+        let mut agent = test_agent();
+        let update = agent.apply_input_sources_read(InputSourcesSnapshot {
+            cursor: id(0x91),
+            sequence: Counter(1),
+            record: initial_record(),
+        });
+        assert!(!update.resync_required);
+        let mut state = ControlState::new();
+        poll_control(&mut agent, &mut state, &config, &id(0x14)).expect("control readback");
+        assert!(state.client.is_some());
+        let environment = agent.environment().expect("environment");
+        assert_eq!(environment.wayland_display(), Some("wayland-0"));
+        server.join().expect("control server");
+    }
+
+    #[test]
+    fn seat_gate_loss_closes_environment_until_fresh_readback() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let socket = directory.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            assert_eq!(read_control_frame(&mut stream)["op"], "negotiate");
+            write_control_frame(
+                &mut stream,
+                json!({
+                    "major": 1,
+                    "minor": 0,
+                    "authority_generation": id(0x16),
+                }),
+            );
+            for (endpoint_revision, gate) in [
+                (1, seat_gate_json(1, "desktop", true, true)),
+                (2, seat_gate_json(2, "paused", false, false)),
+                (2, seat_gate_json(3, "desktop", true, true)),
+            ] {
+                let endpoints = read_control_frame(&mut stream);
+                assert_eq!(endpoints["op"], "get_endpoints");
+                write_control_frame(
+                    &mut stream,
+                    serde_json::to_value(endpoint_response(endpoint_revision)).unwrap(),
+                );
+                let gate_frame = read_control_frame(&mut stream);
+                assert_eq!(gate_frame["op"], "get_session_seat_gate");
+                write_control_frame(&mut stream, gate);
+            }
+        });
+        let config = control_config(socket);
+        let mut agent = test_agent();
+        let update = agent.apply_input_sources_read(InputSourcesSnapshot {
+            cursor: id(0x91),
+            sequence: Counter(1),
+            record: initial_record(),
+        });
+        assert!(!update.resync_required);
+        let mut state = ControlState::new();
+        poll_control(&mut agent, &mut state, &config, &id(0x14)).expect("initial readback");
+        assert!(agent.environment().is_some());
+        assert!(state.client.is_some());
+
+        poll_control(&mut agent, &mut state, &config, &id(0x14)).expect("paused seat gate");
+        assert!(agent.environment().is_none());
+        assert!(state.client.is_some());
+
+        poll_control(&mut agent, &mut state, &config, &id(0x14)).expect("recovered seat gate");
+        assert!(agent.environment().is_some());
+        server.join().expect("control server");
+    }
+
+    #[test]
+    fn missing_seat_binding_and_control_failures_keep_environment_closed() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let socket = directory.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            assert_eq!(read_control_frame(&mut stream)["op"], "negotiate");
+            write_control_frame(
+                &mut stream,
+                json!({
+                    "major": 1,
+                    "minor": 0,
+                    "authority_generation": id(0x16),
+                }),
+            );
+            let endpoints = read_control_frame(&mut stream);
+            assert_eq!(endpoints["op"], "get_endpoints");
+            write_control_frame(
+                &mut stream,
+                serde_json::to_value(endpoint_response(1)).unwrap(),
+            );
+            let gate = read_control_frame(&mut stream);
+            assert_eq!(gate["op"], "get_session_seat_gate");
+            write_control_frame(&mut stream, json!({"error": "not_available"}));
+        });
+        let config = control_config(socket);
+        let mut agent = test_agent();
+        let mut state = ControlState::new();
+        poll_control(&mut agent, &mut state, &config, &id(0x14)).expect("no seat binding");
+        assert!(state.client.is_none());
+        assert!(agent.environment().is_none());
+
+        agent.apply_input_sources_read(InputSourcesSnapshot {
+            cursor: id(0x91),
+            sequence: Counter(1),
+            record: initial_record(),
+        });
+        poll_control(&mut agent, &mut state, &config, &id(0x14)).expect("gate rejection");
+        assert!(agent.environment().is_none());
+        assert!(state.client.is_none());
+        server.join().expect("control server");
     }
 }

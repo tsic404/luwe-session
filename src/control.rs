@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::ids::Id;
 use crate::protocol::{decode_strict, ByteVec};
-use crate::readiness::{EndpointProtocol, EndpointsResponse};
+use crate::readiness::{EndpointProtocol, EndpointsResponse, EnvReject, SeatGate};
 use crate::schema::{Context, Reason, Ref, RefKind};
 
 const MAX_CONTROL_FRAME: usize = 262_144;
@@ -95,6 +95,8 @@ pub struct PrepareLaunchReply {
     pub launch_slot: Id,
     pub launch_id: Id,
     pub host_generation: Id,
+    pub launch_revision: u64,
+    #[serde(default)]
     pub expires_at_mono_ns: u64,
     #[serde(default)]
     pub already_registered: bool,
@@ -107,9 +109,14 @@ impl PrepareLaunchReply {
                 "prepared launch does not echo the request".into(),
             ));
         }
-        if self.expires_at_mono_ns == 0 {
+        if self.launch_slot.as_str() == "00000000000000000000000000000000" {
             return Err(ControlError::Protocol(
-                "prepared launch must carry an expiry".into(),
+                "prepared launch slot must be non-zero".into(),
+            ));
+        }
+        if self.launch_revision == 0 {
+            return Err(ControlError::Protocol(
+                "prepared launch must carry a launch revision".into(),
             ));
         }
         Ok(())
@@ -133,6 +140,7 @@ pub struct GetLaunchResult {
     pub domain: Ref,
     pub launch_id: Id,
     pub host_generation: Id,
+    pub launch_revision: u64,
     pub phase: LaunchPhase,
     #[serde(default)]
     pub endpoint: Option<Ref>,
@@ -181,6 +189,11 @@ impl GetLaunchResult {
         if self.login.kind != RefKind::Login || self.domain.kind != RefKind::Domain {
             return Err(ControlError::Protocol(
                 "launch result login/domain refs are invalid".into(),
+            ));
+        }
+        if self.launch_revision == 0 {
+            return Err(ControlError::Protocol(
+                "launch result must carry a launch revision".into(),
             ));
         }
         let first_window_present = self.endpoint.is_some()
@@ -306,6 +319,13 @@ pub trait DomainControl {
         login: &Ref,
         domain: &Ref,
     ) -> Result<EndpointsResponse, ControlError>;
+    fn get_session_seat_gate(
+        &mut self,
+        login: &Ref,
+        domain: &Ref,
+        seat_id: &Ref,
+        generation: &Id,
+    ) -> Result<SeatGate, ControlError>;
     fn prepare_launch(
         &mut self,
         request: &PrepareLaunchRequest,
@@ -318,15 +338,14 @@ pub trait DomainControl {
     ) -> Result<GetLaunchResult, ControlError>;
 }
 
-/// Provisional client for Seatloom's C-R8-Q logical operations.
+/// C-R2 negotiated client for Seatloom's C-R8-Q operations.
 ///
-/// The frozen design anchor defines identity and operation semantics but not
-/// this control wire. The runtime must not connect or send control handshake,
-/// negotiation or read requests through this client until the wire and its
-/// upstream implementation are frozen.
+/// The 4-byte little-endian length-prefix JSON frames are an internal
+/// encoding adapter; the operation objects carry the frozen C-R2 read versus
+/// mutation distinction, one-time request IDs, references and stable errors.
 pub struct SeatloomControlClient {
     stream: UnixStream,
-    next_request: u64,
+    authority_generation: Id,
 }
 
 impl SeatloomControlClient {
@@ -354,90 +373,76 @@ impl SeatloomControlClient {
         }
         let mut client = Self {
             stream,
-            next_request: 1,
+            authority_generation: Id::from_bytes([0; 16]),
         };
         client.negotiate()?;
         Ok(client)
     }
 
+    pub fn authority_generation(&self) -> &Id {
+        &self.authority_generation
+    }
+
     fn negotiate(&mut self) -> Result<(), ControlError> {
         let response = self.exchange(json!({"op": "negotiate", "major": 1}))?;
-        if response.get("status").and_then(Value::as_str) != Some("ok") {
-            return Err(ControlError::Protocol("negotiate was not accepted".into()));
-        }
-        if response.get("major").and_then(Value::as_u64) != Some(1) {
+        let major = response
+            .get("major")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ControlError::Protocol("negotiate lacks major".into()))?;
+        if major != 1 {
             return Err(ControlError::Rejected(Reason::ProtocolMismatch));
         }
-        let _authority: Id = serde_json::from_value(
+        let minor = response
+            .get("minor")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ControlError::Protocol("negotiate lacks minor".into()))?;
+        if minor > u16::MAX as u64 {
+            return Err(ControlError::Protocol(
+                "negotiate minor is out of range".into(),
+            ));
+        }
+        let authority: Id = serde_json::from_value(
             response
                 .get("authority_generation")
                 .cloned()
                 .ok_or_else(|| ControlError::Protocol("negotiate lacks authority".into()))?,
         )
         .map_err(|_| ControlError::Protocol("invalid authority generation".into()))?;
+        self.authority_generation = authority;
         Ok(())
     }
 
     fn exchange(&mut self, request: Value) -> Result<Value, ControlError> {
-        let mut request = request;
-        if let Some(object) = request.as_object_mut() {
-            object.insert("request_id".into(), json!(self.next_request));
-        }
-        self.next_request = self.next_request.saturating_add(1);
         let body = serde_json::to_vec(&request)
             .map_err(|error| ControlError::Protocol(error.to_string()))?;
         write_frame(&mut self.stream, &body)?;
         let body = read_frame(&mut self.stream)?;
-        decode_strict(&body).map_err(|error| ControlError::Protocol(error.to_string()))
-    }
-
-    fn json_result(&self, response: Value, expected_status: &str) -> Result<Value, ControlError> {
-        match response.get("status").and_then(Value::as_str) {
-            Some("err") => {
-                let error = response
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("invalid_argument");
-                Err(ControlError::from_error_text(error))
-            }
-            Some(status) if status == expected_status => {
-                let json = response
-                    .get("json")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| ControlError::Protocol("response lacks json body".into()))?;
-                decode_strict(json.as_bytes())
-                    .map_err(|error| ControlError::Protocol(error.to_string()))
-            }
-            _ => Err(ControlError::Protocol(format!(
-                "unexpected control status for {expected_status}"
-            ))),
+        let value: Value =
+            decode_strict(&body).map_err(|error| ControlError::Protocol(error.to_string()))?;
+        if let Some(error) = value.get("error").and_then(Value::as_str) {
+            return Err(ControlError::from_error_text(error));
         }
+        Ok(value)
     }
 }
 
 impl DomainControl for SeatloomControlClient {
     fn reserve_request_id(&mut self) -> Result<Id, ControlError> {
         let response = self.exchange(json!({"op": "reserve_request_id"}))?;
-        match response.get("status").and_then(Value::as_str) {
-            Some("err") => {
-                let error = response
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("invalid_argument");
-                Err(ControlError::from_error_text(error))
-            }
-            Some("ok") => {
-                let request_id = response
-                    .get("request_id")
-                    .cloned()
-                    .ok_or_else(|| ControlError::Protocol("reserve lacks request_id".into()))?;
-                serde_json::from_value(request_id)
+        let request_id: Id = response
+            .get("request_id")
+            .cloned()
+            .ok_or_else(|| ControlError::Protocol("reserve lacks request_id".into()))
+            .and_then(|value| {
+                serde_json::from_value(value)
                     .map_err(|_| ControlError::Protocol("invalid request_id".into()))
-            }
-            _ => Err(ControlError::Protocol(
-                "unexpected control status for reserve_request_id".into(),
-            )),
+            })?;
+        if request_id.as_str() == "00000000000000000000000000000000" {
+            return Err(ControlError::Protocol(
+                "reserved request_id must be non-zero".into(),
+            ));
         }
+        Ok(request_id)
     }
 
     fn get_endpoints(
@@ -450,8 +455,48 @@ impl DomainControl for SeatloomControlClient {
             "login": login,
             "domain": domain,
         }))?;
-        let body = self.json_result(response, "endpoints")?;
-        serde_json::from_value(body).map_err(|error| ControlError::Protocol(error.to_string()))
+        let endpoints: EndpointsResponse = serde_json::from_value(response)
+            .map_err(|error| ControlError::Protocol(error.to_string()))?;
+        if endpoints.login != *login || endpoints.domain != *domain {
+            return Err(ControlError::Protocol(
+                "endpoints reply does not match the request".into(),
+            ));
+        }
+        if endpoints.authority_generation != self.authority_generation {
+            return Err(ControlError::Rejected(Reason::StaleGeneration));
+        }
+        Ok(endpoints)
+    }
+
+    fn get_session_seat_gate(
+        &mut self,
+        login: &Ref,
+        domain: &Ref,
+        seat_id: &Ref,
+        generation: &Id,
+    ) -> Result<SeatGate, ControlError> {
+        let response = self.exchange(json!({
+            "op": "get_session_seat_gate",
+            "login": login,
+            "domain": domain,
+            "seat_id": seat_id,
+            "generation": generation,
+        }))?;
+        let gate: SeatGate = serde_json::from_value(response)
+            .map_err(|error| ControlError::Protocol(error.to_string()))?;
+        if gate.seat_id != *seat_id || gate.generation != *generation {
+            return Err(ControlError::Protocol(
+                "seat gate reply does not match the request".into(),
+            ));
+        }
+        if gate.authority_generation != self.authority_generation {
+            return Err(ControlError::Rejected(Reason::StaleGeneration));
+        }
+        gate.validate().map_err(|error| match error {
+            EnvReject::Malformed(message) => ControlError::Protocol(message),
+            other => ControlError::Protocol(format!("invalid seat gate: {other:?}")),
+        })?;
+        Ok(gate)
     }
 
     fn prepare_launch(
@@ -467,8 +512,7 @@ impl DomainControl for SeatloomControlClient {
             "host_generation": request.host_generation,
             "endpoint": request.endpoint,
         }))?;
-        let body = self.json_result(response, "launch")?;
-        let reply: PrepareLaunchReply = serde_json::from_value(body)
+        let reply: PrepareLaunchReply = serde_json::from_value(response)
             .map_err(|error| ControlError::Protocol(error.to_string()))?;
         reply.validate(request)?;
         Ok(reply)
@@ -486,8 +530,7 @@ impl DomainControl for SeatloomControlClient {
             "domain": domain,
             "launch_id": launch_id,
         }))?;
-        let body = self.json_result(response, "launch")?;
-        serde_json::from_value(body).map_err(|error| ControlError::Protocol(error.to_string()))
+        serde_json::from_value(response).map_err(|error| ControlError::Protocol(error.to_string()))
     }
 }
 
@@ -535,6 +578,7 @@ mod tests {
             domain: domain(),
             launch_id: id(0x81),
             host_generation: id(0x15),
+            launch_revision: 2,
             phase,
             endpoint: Some(Ref::new(RefKind::Endpoint, id(0x82), id(0x83))),
             protocol: Some("wayland".into()),
@@ -624,6 +668,7 @@ mod tests {
             launch_slot: id(0x92),
             launch_id: id(0x81),
             host_generation: id(0x15),
+            launch_revision: 1,
             expires_at_mono_ns: 10,
             already_registered: false,
         };
@@ -631,6 +676,9 @@ mod tests {
         let mut wrong = reply.clone();
         wrong.launch_id = id(0x93);
         assert!(wrong.validate(&request).is_err());
+        let mut zero_revision = reply;
+        zero_revision.launch_revision = 0;
+        assert!(zero_revision.validate(&request).is_err());
     }
 
     #[test]
@@ -644,10 +692,11 @@ mod tests {
             let negotiate =
                 serde_json::from_slice::<Value>(&read_frame(&mut stream).unwrap()).unwrap();
             assert_eq!(negotiate["op"], "negotiate");
+            assert_eq!(negotiate["major"], 1);
+            assert!(negotiate.get("request_id").is_none());
             write_frame(
                 &mut stream,
                 &serde_json::to_vec(&json!({
-                    "status": "ok",
                     "major": 1,
                     "minor": 0,
                     "authority_generation": id(0x90),
@@ -659,7 +708,11 @@ mod tests {
             let endpoints =
                 serde_json::from_slice::<Value>(&read_frame(&mut stream).unwrap()).unwrap();
             assert_eq!(endpoints["op"], "get_endpoints");
+            assert!(endpoints.get("meta").is_none());
+            assert!(endpoints.get("request_id").is_none());
             let view = json!({
+                "publisher": null,
+                "version": null,
                 "profile": "luwe_managed",
                 "role": "seatloom_domain",
                 "login": login_ref(0x11, 0x12),
@@ -669,30 +722,31 @@ mod tests {
                 "revision": 3,
                 "endpoints": [],
             });
+            write_frame(&mut stream, &serde_json::to_vec(&view).unwrap()).unwrap();
+
+            let reserve =
+                serde_json::from_slice::<Value>(&read_frame(&mut stream).unwrap()).unwrap();
+            assert_eq!(reserve["op"], "reserve_request_id");
+            assert!(reserve.get("request_id").is_none());
             write_frame(
                 &mut stream,
-                &serde_json::to_vec(&json!({
-                    "status": "endpoints",
-                    "json": view.to_string(),
-                }))
-                .unwrap(),
+                &serde_json::to_vec(&json!({"request_id": id(0x93)})).unwrap(),
             )
             .unwrap();
 
             let prepare =
                 serde_json::from_slice::<Value>(&read_frame(&mut stream).unwrap()).unwrap();
             assert_eq!(prepare["op"], "prepare_launch");
+            assert_eq!(prepare["meta"]["request_id"], json!(id(0x93)));
+            assert!(prepare.get("request_id").is_none());
             write_frame(
                 &mut stream,
                 &serde_json::to_vec(&json!({
-                    "status": "launch",
-                    "json": json!({
-                        "launch_slot": id(0x92),
-                        "launch_id": id(0x81),
-                        "host_generation": id(0x15),
-                        "expires_at_mono_ns": 500,
-                    })
-                    .to_string(),
+                    "launch_slot": id(0x92),
+                    "launch_id": id(0x81),
+                    "host_generation": id(0x15),
+                    "launch_revision": 1,
+                    "expires_at_mono_ns": 500,
                 }))
                 .unwrap(),
             )
@@ -701,13 +755,10 @@ mod tests {
             let launch =
                 serde_json::from_slice::<Value>(&read_frame(&mut stream).unwrap()).unwrap();
             assert_eq!(launch["op"], "get_launch");
+            assert!(launch.get("meta").is_none());
             write_frame(
                 &mut stream,
-                &serde_json::to_vec(&json!({
-                    "status": "err",
-                    "error": "not_ready",
-                }))
-                .unwrap(),
+                &serde_json::to_vec(&json!({"error": "not_ready"})).unwrap(),
             )
             .unwrap();
         });
@@ -719,7 +770,7 @@ mod tests {
         assert_eq!(endpoints.revision, 3);
         let request = PrepareLaunchRequest {
             meta: LaunchMeta {
-                request_id: id(0x93),
+                request_id: client.reserve_request_id().expect("reserve"),
                 authority_generation: id(0x90),
                 context: crate::schema::test_support::context(login_ref(0x11, 0x12)),
                 expected_revision: 3,
@@ -731,10 +782,186 @@ mod tests {
         };
         let reply = client.prepare_launch(&request).expect("prepare");
         assert_eq!(reply.launch_slot, id(0x92));
+        assert_eq!(reply.launch_revision, 1);
         assert_eq!(
             client.get_launch(&login_ref(0x11, 0x12), &domain(), &id(0x81)),
             Err(ControlError::Rejected(Reason::NotReady))
         );
         server.join().expect("control server");
+    }
+
+    #[test]
+    fn control_client_rejects_negotiate_mismatch_and_authority_drift() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let socket = directory.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let uid = unsafe { libc::getuid() };
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_frame(&mut stream).unwrap();
+            write_frame(
+                &mut stream,
+                &serde_json::to_vec(&json!({
+                    "error": "protocol_mismatch",
+                    "supported_majors": [1],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        });
+        assert!(matches!(
+            SeatloomControlClient::connect(&socket, uid),
+            Err(ControlError::Rejected(Reason::ProtocolMismatch))
+        ));
+        server.join().expect("server");
+
+        let socket = directory.path().join("drift.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_frame(&mut stream).unwrap();
+            write_frame(
+                &mut stream,
+                &serde_json::to_vec(&json!({
+                    "major": 1,
+                    "minor": 0,
+                    "authority_generation": id(0x90),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let _ = read_frame(&mut stream).unwrap();
+            write_frame(
+                &mut stream,
+                &serde_json::to_vec(&json!({
+                    "publisher": null,
+                    "version": null,
+                    "profile": "luwe_managed",
+                    "role": "seatloom_domain",
+                    "login": login_ref(0x11, 0x12),
+                    "domain": domain(),
+                    "host_generation": id(0x15),
+                    "authority_generation": id(0x99),
+                    "revision": 3,
+                    "endpoints": [],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        });
+        let mut client = SeatloomControlClient::connect(&socket, uid).expect("connect");
+        assert_eq!(
+            client.get_endpoints(&login_ref(0x11, 0x12), &domain()),
+            Err(ControlError::Rejected(Reason::StaleGeneration))
+        );
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn control_client_frames_seat_gate_and_validates_echo_authority_and_state() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let socket = directory.path().join("seat-gate.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let uid = unsafe { libc::getuid() };
+        let seat = Ref::new(RefKind::Seat, id(0x41), id(0x42));
+        let generation = id(0x42);
+        let server_seat = seat.clone();
+        let server_generation = generation.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_frame(&mut stream).unwrap();
+            write_frame(
+                &mut stream,
+                &serde_json::to_vec(&json!({
+                    "major": 1,
+                    "minor": 0,
+                    "authority_generation": id(0x90),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let request =
+                serde_json::from_slice::<Value>(&read_frame(&mut stream).unwrap()).unwrap();
+            assert_eq!(request["op"], "get_session_seat_gate");
+            assert_eq!(request["login"], json!(login_ref(0x11, 0x12)));
+            assert_eq!(request["domain"], json!(domain()));
+            assert_eq!(request["seat_id"], json!(server_seat));
+            assert_eq!(request["generation"], json!(server_generation));
+            for forbidden in ["meta", "request_id", "role", "uid", "login_generation"] {
+                assert!(request.get(forbidden).is_none(), "unexpected {forbidden}");
+            }
+            let valid = json!({
+                "seat_id": server_seat,
+                "generation": server_generation,
+                "authority_generation": id(0x90),
+                "revision": 4,
+                "state": "desktop",
+                "presentation_valid": true,
+                "input_route_valid": true,
+            });
+            write_frame(&mut stream, &serde_json::to_vec(&valid).unwrap()).unwrap();
+
+            let mut wrong_seat = valid.clone();
+            wrong_seat["seat_id"] = json!(Ref::new(RefKind::Seat, id(0x43), id(0x42)));
+            let mut wrong_authority = valid.clone();
+            wrong_authority["authority_generation"] = json!(id(0x99));
+            let mut zero_revision = valid.clone();
+            zero_revision["revision"] = json!(0);
+            let mut non_desktop_true = valid;
+            non_desktop_true["state"] = json!("paused");
+            let replies = [
+                wrong_seat,
+                wrong_authority,
+                json!({"error": "invalid_argument"}),
+                json!({"error": "unauthenticated"}),
+                json!({"error": "not_authorized"}),
+                json!({"error": "not_available"}),
+                json!({"error": "authority_unavailable"}),
+                zero_revision,
+                non_desktop_true,
+            ];
+            for reply in replies {
+                let _ = read_frame(&mut stream).unwrap();
+                write_frame(&mut stream, &serde_json::to_vec(&reply).unwrap()).unwrap();
+            }
+        });
+
+        let mut client = SeatloomControlClient::connect(&socket, uid).expect("connect");
+        let gate = client
+            .get_session_seat_gate(&login_ref(0x11, 0x12), &domain(), &seat, &generation)
+            .expect("seat gate");
+        assert_eq!(gate.seat_id, seat);
+        assert_eq!(gate.generation, generation);
+        assert_eq!(gate.revision, 4);
+        assert!(gate.presentation_valid && gate.input_route_valid);
+        assert!(matches!(
+            client.get_session_seat_gate(&login_ref(0x11, 0x12), &domain(), &seat, &generation),
+            Err(ControlError::Protocol(_))
+        ));
+        assert_eq!(
+            client.get_session_seat_gate(&login_ref(0x11, 0x12), &domain(), &seat, &generation),
+            Err(ControlError::Rejected(Reason::StaleGeneration))
+        );
+        for reason in [
+            Reason::InvalidArgument,
+            Reason::Unauthenticated,
+            Reason::NotAuthorized,
+            Reason::NotAvailable,
+            Reason::AuthorityUnavailable,
+        ] {
+            assert_eq!(
+                client
+                    .get_session_seat_gate(&login_ref(0x11, 0x12), &domain(), &seat, &generation,),
+                Err(ControlError::Rejected(reason))
+            );
+        }
+        for _ in 0..2 {
+            assert!(matches!(
+                client
+                    .get_session_seat_gate(&login_ref(0x11, 0x12), &domain(), &seat, &generation,),
+                Err(ControlError::Protocol(_))
+            ));
+        }
+        server.join().expect("server");
     }
 }

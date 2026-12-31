@@ -9,3 +9,4 @@ pub mod readiness;
 pub mod runtime;
 pub mod schema;
 pub mod startup;
+pub mod supervised;
